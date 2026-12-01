@@ -3,7 +3,6 @@
 """
 Generate sample-wise attention-head importance labels for ChartQA.
 
-
 Label design:
   1. Run the full Qwen2.5-VL model with teacher forcing on the ground-truth answer.
   2. Calculate mean CE over answer tokens only (not image/question/prompt tokens).
