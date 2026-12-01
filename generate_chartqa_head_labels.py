@@ -34,11 +34,11 @@ def parse_args():
     )
     parser.add_argument(
         "--data_path", type=str,
-        default="data/vlmeval/ChartQA_local.tsv"
+        default="data/vlmeval/ChartQA_TEST_local.tsv"
     )
     parser.add_argument(
         "--image_root", type=str,
-        default="data/vlmeval/images/ChartQA"
+        default="data/vlmeval/images/ChartQA_TEST"
     )
     parser.add_argument(
         "--output", type=str,
