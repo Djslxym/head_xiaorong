@@ -10,7 +10,7 @@ import pandas as pd
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Generate sample-wise visual QK attention-head ablation labels."
+        description="Generate sample-wise entire attention-head ablation labels."
     )
     parser.add_argument(
         "--model_path", type=str,
@@ -332,7 +332,7 @@ def calculate_answer_loss(
                 and state.get("intercepted_calls", 0) == calls_before
             ):
                 raise RuntimeError(
-                    "Visual QK ablation hook did not intercept SDPA "
+                    "Entire-head ablation hook did not intercept SDPA "
                     "in the selected layer."
                 )
 
@@ -373,17 +373,21 @@ def calculate_answer_loss(
 
 def install_visual_head_ablation(model, layer_index):
     """
-    Simultaneously ablate visual Q and visual K for one query head.
+    Entire attention-head ablation.
 
-    K ablation:
-        Mask visual-key columns before Softmax.
+    For the selected query head:
+        Zero its attention output at ALL query positions.
 
-    Q ablation:
-        Zero the selected head's attention outputs at visual-query rows.
+    This includes:
+        - Visual Query positions.
+        - Text Query positions.
 
-    Text positions and other heads remain unchanged.
+    The selected head's output is zeroed after SDPA.
+    Other attention heads remain unchanged.
+
+    The visual token mask is retained separately for statistics only.
+    It does not participate in the ablation operation.
     """
-    import torch
     import torch.nn.functional as F
 
     layers = model.model.language_model.layers
@@ -400,7 +404,7 @@ def install_visual_head_ablation(model, layer_index):
     head_dim = attention.head_dim
     num_kv_heads = attention.num_key_value_heads
 
-    print("\n========== Visual QK Attention Ablation Structure ==========")
+    print("\n========== Entire Attention Head Ablation Structure ==========")
     print("Layer:", layer_index)
     print("Query Heads:", num_heads)
     print("KV Heads:", num_kv_heads)
@@ -436,12 +440,12 @@ def install_visual_head_ablation(model, layer_index):
         enable_gqa=False,
     ):
         head_index = state["head"]
-        visual_mask = state["visual_mask"]
 
+        # Baseline forward or other layers:
+        # execute the original SDPA without modification.
         if (
             not state["target_layer_active"]
             or head_index is None
-            or visual_mask is None
         ):
             return original_sdpa(
                 query,
@@ -461,7 +465,6 @@ def install_visual_head_ablation(model, layer_index):
             )
 
         batch_size, query_heads, query_len, _ = query.shape
-        key_len = key.shape[-2]
 
         if not (0 <= int(head_index) < query_heads):
             raise RuntimeError(
@@ -469,134 +472,48 @@ def install_visual_head_ablation(model, layer_index):
                 f"for {query_heads} query heads."
             )
 
-        if visual_mask.shape != (batch_size, key_len):
-            raise RuntimeError(
-                "Visual mask/key length mismatch: "
-                f"mask={tuple(visual_mask.shape)}, key_len={key_len}"
-            )
-
-        if query_len != key_len:
-            raise RuntimeError(
-                "Visual QK ablation requires aligned full-sequence "
-                f"positions: query_len={query_len}, key_len={key_len}."
-            )
-
-        if visual_mask.shape != (batch_size, query_len):
-            raise RuntimeError(
-                "Visual mask/query length mismatch: "
-                f"mask={tuple(visual_mask.shape)}, query_len={query_len}"
-            )
-
-        # Convert the existing mask to additive [B,H,Q,K].
-        if attn_mask is None:
-            base_mask = torch.zeros(
-                (batch_size, query_heads, query_len, key_len),
-                dtype=query.dtype,
-                device=query.device,
-            )
-        else:
-            mask = attn_mask.to(device=query.device)
-
-            if mask.dtype == torch.bool:
-                base_mask = torch.zeros(
-                    mask.shape,
-                    dtype=query.dtype,
-                    device=query.device,
-                )
-                base_mask = base_mask.masked_fill(
-                    ~mask,
-                    float("-inf"),
-                )
-            else:
-                base_mask = mask.to(dtype=query.dtype)
-
-            if base_mask.ndim == 2:
-                base_mask = base_mask[None, None, :, :]
-            elif base_mask.ndim == 3:
-                base_mask = base_mask[:, None, :, :]
-
-            try:
-                base_mask = base_mask.expand(
-                    batch_size,
-                    query_heads,
-                    query_len,
-                    key_len,
-                ).clone()
-            except RuntimeError as exc:
-                raise RuntimeError(
-                    "Cannot broadcast attention mask to "
-                    f"[{batch_size},{query_heads},{query_len},{key_len}]. "
-                    f"Original mask shape: {tuple(attn_mask.shape)}"
-                ) from exc
-
-        # Materialize causal masking.
-        if is_causal:
-            causal = torch.ones(
-                (query_len, key_len),
-                dtype=torch.bool,
-                device=query.device,
-            ).tril(diagonal=key_len - query_len)
-
-            base_mask = base_mask.masked_fill(
-                ~causal[None, None, :, :],
-                float("-inf"),
-            )
-
-            is_causal = False
-
-        visual_mask = visual_mask.to(
-            device=query.device,
-            dtype=torch.bool,
-        )
-
-        modified_mask = base_mask.clone()
-
-        # K ablation: block visual Key columns.
-        modified_mask[:, head_index, :, :] = (
-            modified_mask[:, head_index, :, :].masked_fill(
-                visual_mask[:, None, :],
-                float("-inf"),
-            )
-        )
-
-        # Avoid fully masked rows.
-        blocked_rows = (
-            modified_mask[:, head_index, :, :] <= -1.0e4
-        ).all(dim=-1)
-
-        if blocked_rows.any():
-            selected_rows = modified_mask[:, head_index, :, :]
-            original_rows = base_mask[:, head_index, :, :]
-
-            selected_rows[blocked_rows] = original_rows[blocked_rows]
-            modified_mask[:, head_index, :, :] = selected_rows
-
         state["intercepted_calls"] += 1
 
+        # First calculate the original attention output.
         output = original_sdpa(
             query,
             key,
             value,
-            attn_mask=modified_mask,
+            attn_mask=attn_mask,
             dropout_p=dropout_p,
-            is_causal=False,
+            is_causal=is_causal,
             scale=scale,
             enable_gqa=enable_gqa,
         )
 
-        # Q ablation: zero visual Query rows for the selected head.
-        # Fully blocked rows are also zeroed to avoid restoring their
-        # original attention output.
-        zero_rows = visual_mask | blocked_rows
-
-        if zero_rows.any():
-            output = output.clone()
-            output[:, head_index, :, :] = (
-                output[:, head_index, :, :].masked_fill(
-                    zero_rows[:, :, None],
-                    0,
-                )
+        if output.ndim != 4:
+            raise RuntimeError(
+                f"Expected SDPA output shape [B,H,Q,D], "
+                f"got {tuple(output.shape)}"
             )
+
+        if output.shape[0] != batch_size:
+            raise RuntimeError(
+                "SDPA output batch size mismatch."
+            )
+
+        if output.shape[1] != query_heads:
+            raise RuntimeError(
+                "SDPA output head count does not match query heads: "
+                f"output={output.shape[1]}, query={query_heads}"
+            )
+
+        if output.shape[2] != query_len:
+            raise RuntimeError(
+                "SDPA output query length mismatch: "
+                f"output={output.shape[2]}, query={query_len}"
+            )
+
+        # Entire-head ablation:
+        # Zero every Query position for the selected head.
+        # Both visual and text Query positions are included.
+        output = output.clone()
+        output[:, head_index, :, :] = 0
 
         return output
 
@@ -617,9 +534,11 @@ def install_visual_head_ablation(model, layer_index):
         target_layer_forward_hook
     )
 
-    print("Visual QK attention ablation hook installed.")
-    print("K ablation: visual Key columns masked before Softmax.")
-    print("Q ablation: visual Query rows zeroed after SDPA.")
+    print("Entire attention-head ablation hook installed.")
+    print("Selected head: all Query positions are zeroed.")
+    print("Visual Query outputs: zeroed.")
+    print("Text Query outputs: zeroed.")
+    print("Other attention heads: unchanged.")
 
     return (
         state,
@@ -686,6 +605,8 @@ def calculate_sample_losses(
         model_inputs,
     )
 
+    # Keep visual token statistics for the original JSONL output.
+    # The visual mask is NOT used by the entire-head ablation hook.
     state["visual_mask"] = visual_mask
     state["visual_token_count"] = visual_count
 
@@ -715,7 +636,7 @@ def calculate_sample_losses(
     head_sum_nlls = []
 
     print()
-    print("========== Head SUM NLL Changes ==========")
+    print("========== Entire Head SUM NLL Changes ==========")
 
     for head_index in range(num_heads):
         state["head"] = head_index
@@ -1003,7 +924,7 @@ def main():
     print(
         "Answer scoring: sum NLL over all answer content tokens"
     )
-    print("Ablation: visual Q and visual K")
+    print("Ablation: entire attention head output zeroing")
 
     model, processor = load_model(args.model_path)
 
@@ -1131,7 +1052,7 @@ def main():
                     "answer_token_ids": answer_token_ids,
                     "label_type": "sum_answer_probability_drop",
                     "ablation_method": (
-                        "mask_visual_query_and_key"
+                        "zero_entire_head_output"
                     ),
                     "visual_token_count": visual_token_count,
                     "baseline_sum_nll": baseline_sum_nll,
